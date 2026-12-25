@@ -34,6 +34,7 @@ type routineExerciseRequest struct {
 }
 
 type routineRequest struct {
+	ID          string                   `json:"id,omitempty"`
 	Name        string                   `json:"name"`
 	Description *string                  `json:"description,omitempty"`
 	Exercises   []routineExerciseRequest `json:"exercises"`
@@ -126,17 +127,26 @@ func toRoutineDetailDTO(d service.RoutineDetail) routineDetailDTO {
 	}
 }
 
-// Create handles POST /api/v1/routines.
+// Create handles POST /api/v1/routines: 201 for a routine created now, 200
+// when the client's id was already the user's own (idempotent replay of an
+// offline creation, sync F2 — the status tells the client that the stored
+// routine may differ from what it sent).
 func (h *RoutineHandler) Create(w http.ResponseWriter, r *http.Request) {
 	req, ok := decodeRoutineRequest(w, r)
 	if !ok {
 		return
 	}
-	detail, err := h.svc.Create(r.Context(), middleware.UserID(r), toRoutineInput(req))
+	in := toRoutineInput(req)
+	in.ID = req.ID
+	detail, created, err := h.svc.Create(r.Context(), middleware.UserID(r), in)
 	if !writeRoutineResult(w, err, "creating routine") {
 		return
 	}
-	writeJSON(w, http.StatusCreated, toRoutineDetailDTO(detail))
+	status := http.StatusOK
+	if created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, toRoutineDetailDTO(detail))
 }
 
 // List handles GET /api/v1/routines (optional ?tag= exact filter).
@@ -280,6 +290,10 @@ func writeRoutineResult(w http.ResponseWriter, err error, what string) bool {
 		return false
 	}
 	switch {
+	case errors.Is(err, ports.ErrIDTaken):
+		// The client-chosen id belongs to someone else: no row attached,
+		// the same anti-leak rule as the 404 for foreign routines.
+		writeError(w, http.StatusConflict, "routine id already exists")
 	case errors.Is(err, ports.ErrInvalidInput):
 		writeError(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, ports.ErrNotFound):

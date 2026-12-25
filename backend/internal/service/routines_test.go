@@ -37,12 +37,22 @@ func (f *fakeRoutineRepo) validate(exes []domain.RoutineExercise) error {
 	return nil
 }
 
-func (f *fakeRoutineRepo) Create(_ context.Context, userID, name string, description *string, exes []domain.RoutineExercise, tags []string) (domain.Routine, error) {
+func (f *fakeRoutineRepo) Create(_ context.Context, userID, routineID, name string, description *string, exes []domain.RoutineExercise, tags []string) (domain.Routine, bool, error) {
 	if err := f.validate(exes); err != nil {
-		return domain.Routine{}, err
+		return domain.Routine{}, false, err
 	}
-	f.nextID++
-	id := fmt.Sprintf("r-%d", f.nextID)
+	id := routineID
+	if id == "" {
+		f.nextID++
+		id = fmt.Sprintf("r-%d", f.nextID)
+	} else if existing, ok := f.findByID(id); ok {
+		// Like the real adapter's ON CONFLICT: the owner's id is a replay,
+		// anyone else's a clash.
+		if existing.UserID != userID {
+			return domain.Routine{}, false, ports.ErrIDTaken
+		}
+		return existing, false, nil
+	}
 	stored := make([]domain.RoutineExercise, 0, len(exes))
 	for i, ex := range exes {
 		ex.Position = i + 1
@@ -54,7 +64,17 @@ func (f *fakeRoutineRepo) Create(_ context.Context, userID, name string, descrip
 	}
 	f.byUser[userID][id] = r
 	f.revs[userID]++
-	return r, nil
+	return r, true, nil
+}
+
+// findByID locates a routine by id across all users (ids are unique).
+func (f *fakeRoutineRepo) findByID(id string) (domain.Routine, bool) {
+	for _, routines := range f.byUser {
+		if r, ok := routines[id]; ok {
+			return r, true
+		}
+	}
+	return domain.Routine{}, false
 }
 
 func (f *fakeRoutineRepo) Update(_ context.Context, userID, routineID, name string, description *string, exes []domain.RoutineExercise, tags []string, expectedRevision *int64) (domain.Routine, error) {
@@ -168,7 +188,7 @@ func TestCreateScalesForDefaultBeginner(t *testing.T) {
 	svc, _, _ := newRoutineService("0001")
 	ctx := context.Background()
 
-	detail, err := svc.Create(ctx, "user-a", RoutineInput{
+	detail, _, err := svc.Create(ctx, "user-a", RoutineInput{
 		Name: "Leg day",
 		Exercises: []domain.RoutineExercise{{
 			ExerciseID: "0001", Position: 1,
@@ -242,7 +262,7 @@ func TestCreateValidatesExercisesAndName(t *testing.T) {
 	svc, repo, _ := newRoutineService("0001")
 	ctx := context.Background()
 
-	if _, err := svc.Create(ctx, "user-a", RoutineInput{
+	if _, _, err := svc.Create(ctx, "user-a", RoutineInput{
 		Name:      "Ghost",
 		Exercises: []domain.RoutineExercise{{ExerciseID: "9999"}},
 	}); !errors.Is(err, ports.ErrInvalidInput) {
@@ -252,7 +272,7 @@ func TestCreateValidatesExercisesAndName(t *testing.T) {
 		t.Error("routine persisted despite invalid exercise")
 	}
 
-	if _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "  "}); !errors.Is(err, ports.ErrInvalidInput) {
+	if _, _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "  "}); !errors.Is(err, ports.ErrInvalidInput) {
 		t.Errorf("Create(blank name) error = %v, want ErrInvalidInput", err)
 	}
 }
@@ -261,7 +281,7 @@ func TestUserIsolationIs404(t *testing.T) {
 	svc, _, _ := newRoutineService("0001")
 	ctx := context.Background()
 
-	detail, err := svc.Create(ctx, "user-a", RoutineInput{Name: "Mine", Exercises: []domain.RoutineExercise{{ExerciseID: "0001"}}})
+	detail, _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "Mine", Exercises: []domain.RoutineExercise{{ExerciseID: "0001"}}})
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -282,7 +302,7 @@ func TestUpdateReplacesAndDeleteRemoves(t *testing.T) {
 	svc, _, _ := newRoutineService("0001", "0002")
 	ctx := context.Background()
 
-	detail, err := svc.Create(ctx, "user-a", RoutineInput{
+	detail, _, err := svc.Create(ctx, "user-a", RoutineInput{
 		Name:      "V1",
 		Tags:      []string{"old"},
 		Exercises: []domain.RoutineExercise{{ExerciseID: "0001"}},
@@ -315,10 +335,10 @@ func TestListFiltersByExactTag(t *testing.T) {
 	svc, _, _ := newRoutineService("0001")
 	ctx := context.Background()
 
-	if _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "Pierna", Tags: []string{"pierna"}}); err != nil {
+	if _, _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "Pierna", Tags: []string{"pierna"}}); err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
-	if _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "Pecho", Tags: []string{"pecho"}}); err != nil {
+	if _, _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "Pecho", Tags: []string{"pecho"}}); err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
 
@@ -369,7 +389,7 @@ func TestCreateValidatesInputCaps(t *testing.T) {
 	for i := range tags {
 		tags[i] = "t"
 	}
-	if _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "X", Tags: tags}); !errors.Is(err, ports.ErrInvalidInput) {
+	if _, _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "X", Tags: tags}); !errors.Is(err, ports.ErrInvalidInput) {
 		t.Errorf("Create(21 tags) error = %v, want ErrInvalidInput", err)
 	}
 
@@ -377,15 +397,15 @@ func TestCreateValidatesInputCaps(t *testing.T) {
 	for i := range exercises {
 		exercises[i] = domain.RoutineExercise{ExerciseID: "0001"}
 	}
-	if _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "X", Exercises: exercises}); !errors.Is(err, ports.ErrInvalidInput) {
+	if _, _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "X", Exercises: exercises}); !errors.Is(err, ports.ErrInvalidInput) {
 		t.Errorf("Create(101 exercises) error = %v, want ErrInvalidInput", err)
 	}
 
-	if _, err := svc.Create(ctx, "user-a", RoutineInput{Name: strings.Repeat("n", maxRoutineNameLen+1)}); !errors.Is(err, ports.ErrInvalidInput) {
+	if _, _, err := svc.Create(ctx, "user-a", RoutineInput{Name: strings.Repeat("n", maxRoutineNameLen+1)}); !errors.Is(err, ports.ErrInvalidInput) {
 		t.Errorf("Create(201-char name) error = %v, want ErrInvalidInput", err)
 	}
 
-	if _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "X", Tags: []string{strings.Repeat("t", maxTagLen+1)}}); !errors.Is(err, ports.ErrInvalidInput) {
+	if _, _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "X", Tags: []string{strings.Repeat("t", maxTagLen+1)}}); !errors.Is(err, ports.ErrInvalidInput) {
 		t.Errorf("Create(51-char tag) error = %v, want ErrInvalidInput", err)
 	}
 }
@@ -394,7 +414,7 @@ func TestUpdateIfMatchConflictAndSuccess(t *testing.T) {
 	svc, repo, _ := newRoutineService("0001")
 	ctx := context.Background()
 
-	detail, err := svc.Create(ctx, "user-a", RoutineInput{Name: "V1", Exercises: []domain.RoutineExercise{{ExerciseID: "0001"}}})
+	detail, _, err := svc.Create(ctx, "user-a", RoutineInput{Name: "V1", Exercises: []domain.RoutineExercise{{ExerciseID: "0001"}}})
 	if err != nil {
 		t.Fatalf("Create() error = %v", err)
 	}
@@ -437,5 +457,62 @@ func TestUpdateIfMatchConflictAndSuccess(t *testing.T) {
 	}
 	if _, ok := repo.byUser["user-a"][id]; !ok {
 		t.Fatal("routine vanished")
+	}
+}
+
+func TestCreateWithClientIDReplayAndClash(t *testing.T) {
+	svc, repo, _ := newRoutineService("0001", "0002")
+	ctx := context.Background()
+	const id = "019a1f3c-7b2e-7cc4-9d5a-2f6b8e4c1a30"
+
+	detail, created, err := svc.Create(ctx, "user-a", RoutineInput{
+		ID: id, Name: "Empuje", Exercises: []domain.RoutineExercise{{ExerciseID: "0001"}},
+	})
+	if err != nil || !created {
+		t.Fatalf("Create(client id) = created %v, err %v; want created, nil", created, err)
+	}
+	if detail.Routine.ID != id || detail.Routine.Revision != 1 {
+		t.Errorf("created routine = id %q rev %d, want %q rev 1", detail.Routine.ID, detail.Routine.Revision, id)
+	}
+
+	// Replaying the same id returns the stored routine and writes nothing.
+	replay, created, err := svc.Create(ctx, "user-a", RoutineInput{
+		ID: id, Name: "Edited later", Exercises: []domain.RoutineExercise{{ExerciseID: "0002"}},
+	})
+	if err != nil || created {
+		t.Fatalf("Create(replay) = created %v, err %v; want replay, nil", created, err)
+	}
+	if replay.Routine.Name != "Empuje" {
+		t.Errorf("replay returned %q, want the stored routine untouched", replay.Routine.Name)
+	}
+	if repo.revs["user-a"] != 1 {
+		t.Errorf("profile rev = %d, want 1 (replay must not bump)", repo.revs["user-a"])
+	}
+
+	// Hex case is normalized: the same id in capitals is still a replay.
+	if _, created, err := svc.Create(ctx, "user-a", RoutineInput{
+		ID: strings.ToUpper(id), Name: "Otra", Exercises: []domain.RoutineExercise{{ExerciseID: "0001"}},
+	}); err != nil || created {
+		t.Errorf("Create(uppercased id) = created %v, err %v; want replay, nil", created, err)
+	}
+
+	// Another user's id is a clash, and the clash persists nothing.
+	if _, _, err := svc.Create(ctx, "user-b", RoutineInput{
+		ID: id, Name: "Ajena", Exercises: []domain.RoutineExercise{{ExerciseID: "0001"}},
+	}); !errors.Is(err, ports.ErrIDTaken) {
+		t.Errorf("Create(foreign id) error = %v, want ErrIDTaken", err)
+	}
+	if len(repo.byUser["user-b"]) != 0 {
+		t.Error("clash persisted a routine for the intruder")
+	}
+
+	// A non-canonical id never reaches the repository.
+	if _, _, err := svc.Create(ctx, "user-a", RoutineInput{
+		ID: "beginner", Name: "X", Exercises: []domain.RoutineExercise{{ExerciseID: "0001"}},
+	}); !errors.Is(err, ports.ErrInvalidInput) {
+		t.Errorf("Create(non-UUID id) error = %v, want ErrInvalidInput", err)
+	}
+	if len(repo.byUser["user-a"]) != 1 {
+		t.Errorf("user-a has %d routines, want 1", len(repo.byUser["user-a"]))
 	}
 }

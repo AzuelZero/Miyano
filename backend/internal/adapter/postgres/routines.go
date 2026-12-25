@@ -27,39 +27,67 @@ func NewRoutineRepository(pool *pgxpool.Pool) *RoutineRepository {
 // Create persists the whole routine atomically. Exercise positions are
 // normalized from the slice order (index+1), so the stored order always
 // matches what the client sent.
-func (r *RoutineRepository) Create(ctx context.Context, userID, name string, description *string, exercises []domain.RoutineExercise, tags []string) (domain.Routine, error) {
+//
+// An empty routineID lets the database assign one. A client-chosen
+// routineID (offline creation, sync F2) makes the write idempotent: the
+// insert is DO NOTHING on a duplicate, so no row back means the id is
+// taken — the user's own id reads as a replay (created=false, nothing
+// written), anyone else's as ErrIDTaken.
+func (r *RoutineRepository) Create(ctx context.Context, userID, routineID, name string, description *string, exercises []domain.RoutineExercise, tags []string) (domain.Routine, bool, error) {
 	if err := r.validateExerciseIDs(ctx, exercises); err != nil {
-		return domain.Routine{}, err
+		return domain.Routine{}, false, err
 	}
 
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return domain.Routine{}, fmt.Errorf("beginning routine transaction: %w", err)
+		return domain.Routine{}, false, fmt.Errorf("beginning routine transaction: %w", err)
 	}
 	defer tx.Rollback(ctx)
 
 	q := gen.New(tx)
-	row, err := q.CreateRoutine(ctx, gen.CreateRoutineParams{
-		UserID:      userID,
-		Name:        name,
-		Description: description,
-	})
+	var row gen.Routine
+	if routineID == "" {
+		row, err = q.CreateRoutine(ctx, gen.CreateRoutineParams{
+			UserID:      userID,
+			Name:        name,
+			Description: description,
+		})
+	} else {
+		row, err = q.CreateRoutineWithID(ctx, gen.CreateRoutineWithIDParams{
+			ID:          routineID,
+			UserID:      userID,
+			Name:        name,
+			Description: description,
+		})
+		if errors.Is(err, pgx.ErrNoRows) {
+			// Taken: the user's own id is an idempotent replay (nothing
+			// written); anyone else's is a clash, reported without the row.
+			existing, loadErr := loadRoutine(ctx, q, userID, routineID)
+			if loadErr != nil {
+				if errors.Is(loadErr, ports.ErrNotFound) {
+					return domain.Routine{}, false, ports.ErrIDTaken
+				}
+				return domain.Routine{}, false, loadErr
+			}
+			return existing, false, nil
+		}
+	}
 	if err != nil {
-		return domain.Routine{}, fmt.Errorf("creating routine: %w", err)
+		return domain.Routine{}, false, fmt.Errorf("creating routine: %w", err)
 	}
 
 	stored, err := insertRoutineBody(ctx, q, row.ID, exercises, tags)
 	if err != nil {
-		return domain.Routine{}, err
+		return domain.Routine{}, false, err
 	}
 	// The profile counter moves in the SAME transaction as the write
 	// (sync contract D1, design decision 3): no committed write with a
 	// stale poll cursor.
 	if err := q.BumpProfileRev(ctx, userID); err != nil {
-		return domain.Routine{}, fmt.Errorf("bumping profile rev: %w", err)
+		return domain.Routine{}, false, fmt.Errorf("bumping profile rev: %w", err)
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return domain.Routine{}, fmt.Errorf("committing routine creation: %w", err)
+		return domain.Routine{}, false, fmt.Errorf("committing routine creation: %w", err)
 	}
 
 	return domain.Routine{
@@ -71,7 +99,7 @@ func (r *RoutineRepository) Create(ctx context.Context, userID, name string, des
 		Revision:    row.Revision,
 		Exercises:   stored,
 		Tags:        tags,
-	}, nil
+	}, true, nil
 }
 
 // Update replaces name, description, exercises and tags in one transaction

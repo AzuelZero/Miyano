@@ -108,14 +108,24 @@ type fakeRoutineRepo struct {
 	revs      map[string]int64
 }
 
-func (f *fakeRoutineRepo) Create(_ context.Context, userID, name string, description *string, exercises []domain.RoutineExercise, tags []string) (domain.Routine, error) {
+func (f *fakeRoutineRepo) Create(_ context.Context, userID, routineID, name string, description *string, exercises []domain.RoutineExercise, tags []string) (domain.Routine, bool, error) {
 	for _, ex := range exercises {
 		if !f.knownExes[ex.ExerciseID] {
-			return domain.Routine{}, fmt.Errorf("%w: unknown exercise %q", ports.ErrInvalidInput, ex.ExerciseID)
+			return domain.Routine{}, false, fmt.Errorf("%w: unknown exercise %q", ports.ErrInvalidInput, ex.ExerciseID)
 		}
 	}
-	f.nextID++
-	id := fmt.Sprintf("rt-%d", f.nextID)
+	id := routineID
+	if id == "" {
+		f.nextID++
+		id = fmt.Sprintf("rt-%d", f.nextID)
+	} else if existing, ok := f.findByID(id); ok {
+		// Like the real adapter's ON CONFLICT: the owner's id is a replay,
+		// anyone else's a clash.
+		if existing.UserID != userID {
+			return domain.Routine{}, false, ports.ErrIDTaken
+		}
+		return existing, false, nil
+	}
 	stored := make([]domain.RoutineExercise, 0, len(exercises))
 	for i, ex := range exercises {
 		ex.Position = i + 1
@@ -127,7 +137,17 @@ func (f *fakeRoutineRepo) Create(_ context.Context, userID, name string, descrip
 	}
 	f.byUser[userID][id] = r
 	f.revs[userID]++
-	return r, nil
+	return r, true, nil
+}
+
+// findByID locates a routine by id across all users (ids are unique).
+func (f *fakeRoutineRepo) findByID(id string) (domain.Routine, bool) {
+	for _, routines := range f.byUser {
+		if r, ok := routines[id]; ok {
+			return r, true
+		}
+	}
+	return domain.Routine{}, false
 }
 
 func (f *fakeRoutineRepo) Update(_ context.Context, userID, routineID, name string, description *string, exercises []domain.RoutineExercise, tags []string, expectedRevision *int64) (domain.Routine, error) {
@@ -628,6 +648,96 @@ func TestRouterRoutineIsolation(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusNotFound {
 		t.Errorf("foreign routine status = %d, want 404 (not 403)", resp.StatusCode)
+	}
+}
+
+func TestRouterRoutineCreateWithClientID(t *testing.T) {
+	srv := httptest.NewServer(newTestRouter())
+	defer srv.Close()
+	owner := registerUser(t, srv.URL, "rt-id-a@example.com")
+	intruder := registerUser(t, srv.URL, "rt-id-b@example.com")
+	const id = "019a1f3c-7b2e-7cc4-9d5a-2f6b8e4c1a30"
+
+	// A new client-chosen id creates under that id: 201, revision 1.
+	create := authedJSON(t, "POST", srv.URL+"/api/v1/routines", owner, map[string]any{
+		"id": id, "name": "Tren superior", "tags": []string{"casa"},
+		"exercises": []map[string]any{{"exercise_id": "0001"}},
+	})
+	var created map[string]any
+	_ = jsonDecode(create.Body, &created)
+	create.Body.Close()
+	if create.StatusCode != http.StatusCreated || created["id"] != id || created["revision"] != float64(1) {
+		t.Fatalf("create with id = %d %+v, want 201 under %q rev 1", create.StatusCode, created, id)
+	}
+
+	// The same id again (the first response was lost) is a replay: 200 with
+	// the stored routine — the different body must NOT overwrite it.
+	replay := authedJSON(t, "POST", srv.URL+"/api/v1/routines", owner, map[string]any{
+		"id": id, "name": "Otra cosa", "exercises": []map[string]any{{"exercise_id": "0002"}},
+	})
+	var existing map[string]any
+	_ = jsonDecode(replay.Body, &existing)
+	replay.Body.Close()
+	if replay.StatusCode != http.StatusOK || existing["name"] != "Tren superior" {
+		t.Errorf("replay = %d %+v, want 200 with the stored routine untouched", replay.StatusCode, existing)
+	}
+
+	// A replay is not a write: one routine, and the profile counter moved once.
+	list := authedJSON(t, "GET", srv.URL+"/api/v1/routines", owner, nil)
+	var items []map[string]any
+	_ = jsonDecode(list.Body, &items)
+	list.Body.Close()
+	if len(items) != 1 {
+		t.Errorf("list = %d routines, want 1 (replay must not duplicate)", len(items))
+	}
+	rev := authedJSON(t, "GET", srv.URL+"/api/v1/me/rev", owner, nil)
+	var revBody map[string]any
+	_ = jsonDecode(rev.Body, &revBody)
+	rev.Body.Close()
+	if revBody["rev"] != float64(1) {
+		t.Errorf("rev = %v, want 1 (replay must not bump)", revBody["rev"])
+	}
+
+	// Someone else's id → 409 without the row, and nothing persisted for them.
+	clash := authedJSON(t, "POST", srv.URL+"/api/v1/routines", intruder, map[string]any{
+		"id": id, "name": "Ajena", "exercises": []map[string]any{{"exercise_id": "0001"}},
+	})
+	var clashBody map[string]any
+	_ = jsonDecode(clash.Body, &clashBody)
+	clash.Body.Close()
+	if clash.StatusCode != http.StatusConflict {
+		t.Errorf("foreign id = %d, want 409", clash.StatusCode)
+	}
+	if _, leaked := clashBody["routine"]; leaked {
+		t.Error("409 for a foreign id leaked the routine")
+	}
+	theirList := authedJSON(t, "GET", srv.URL+"/api/v1/routines", intruder, nil)
+	var theirs []map[string]any
+	_ = jsonDecode(theirList.Body, &theirs)
+	theirList.Body.Close()
+	if len(theirs) != 0 {
+		t.Errorf("intruder ended with %d routines, want 0", len(theirs))
+	}
+
+	// A non-canonical id → 400, never the 500 of a failed uuid cast.
+	bad := authedJSON(t, "POST", srv.URL+"/api/v1/routines", owner, map[string]any{
+		"id": "beginner", "name": "X", "exercises": []map[string]any{{"exercise_id": "0001"}},
+	})
+	bad.Body.Close()
+	if bad.StatusCode != http.StatusBadRequest {
+		t.Errorf("non-UUID id = %d, want 400", bad.StatusCode)
+	}
+
+	// PUT ignores a body id: the path decides which routine is replaced.
+	update := authedJSON(t, "PUT", srv.URL+"/api/v1/routines/"+id, owner, map[string]any{
+		"id": "019a1f3c-7b2e-7cc4-9d5a-2f6b8e4c1a31", "name": "Renombrada",
+		"exercises": []map[string]any{{"exercise_id": "0001"}},
+	})
+	var updated map[string]any
+	_ = jsonDecode(update.Body, &updated)
+	update.Body.Close()
+	if update.StatusCode != http.StatusOK || updated["id"] != id {
+		t.Errorf("PUT with a body id = %d id %v, want 200 and the path id", update.StatusCode, updated["id"])
 	}
 }
 

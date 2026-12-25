@@ -39,6 +39,9 @@ func NewRoutineService(routines ports.RoutineRepository, levels ports.FitnessLev
 
 // RoutineInput is what create and update receive from the transport.
 type RoutineInput struct {
+	// ID: client-chosen routine id for an offline creation (sync F2); empty
+	// lets the database assign one. Update ignores it.
+	ID          string
 	Name        string
 	Description *string
 	Exercises   []domain.RoutineExercise
@@ -67,15 +70,29 @@ type RoutineDetail struct {
 }
 
 // Create validates and persists a new routine, returning its full detail.
-func (s *RoutineService) Create(ctx context.Context, userID string, in RoutineInput) (RoutineDetail, error) {
+// created is false when the client's id was already the user's own: the
+// stored routine comes back untouched (idempotent replay of an offline
+// creation, sync F2).
+func (s *RoutineService) Create(ctx context.Context, userID string, in RoutineInput) (RoutineDetail, bool, error) {
+	// A client-chosen id must be canonical BEFORE it reaches the database:
+	// PostgreSQL answers a bad uuid with a cast error, i.e. a 500.
+	if in.ID != "" && !domain.IsUUID(in.ID) {
+		return RoutineDetail{}, false, fmt.Errorf("%w: id must be a UUID", ports.ErrInvalidInput)
+	}
 	if err := validateRoutineInput(in); err != nil {
-		return RoutineDetail{}, err
+		return RoutineDetail{}, false, err
 	}
-	routine, err := s.routines.Create(ctx, userID, in.Name, in.Description, in.Exercises, in.Tags)
+	// Lower-cased so the id compares equal on both sides: PostgreSQL stores
+	// uuids in lower case and returns them so.
+	routine, created, err := s.routines.Create(ctx, userID, strings.ToLower(in.ID), in.Name, in.Description, in.Exercises, in.Tags)
 	if err != nil {
-		return RoutineDetail{}, err
+		return RoutineDetail{}, false, err
 	}
-	return s.detail(ctx, userID, routine)
+	detail, err := s.detail(ctx, userID, routine)
+	if err != nil {
+		return RoutineDetail{}, false, err
+	}
+	return detail, created, nil
 }
 
 // Update replaces the routine completely and returns the new detail. A

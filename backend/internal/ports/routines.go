@@ -27,13 +27,22 @@ func (e *ConflictError) Error() string { return "routine was modified concurrent
 // Is makes errors.Is(err, ErrConflict) work through the wrapper.
 func (e *ConflictError) Is(target error) bool { return target == ErrConflict }
 
+// ErrIDTaken signals a client-chosen routine id that already belongs to
+// another user (offline creation, sync F2). Handlers map it to 409 without
+// attaching the row — the create-side twin of the 404-for-foreign rule.
+var ErrIDTaken = errors.New("routine id already exists")
+
 // RoutineRepository persists routines with their exercises and tags.
 // Every method is scoped to userID: another user's routine is
 // indistinguishable from a missing one (ErrNotFound, never 403).
 type RoutineRepository interface {
-	// Create persists the whole routine atomically. Returns ErrInvalidInput
-	// when an exercise id is not in the catalog.
-	Create(ctx context.Context, userID string, name string, description *string, exercises []domain.RoutineExercise, tags []string) (domain.Routine, error)
+	// Create persists the whole routine atomically. An empty routineID lets
+	// the database assign one. A client-chosen routineID (offline creation,
+	// sync F2) makes the write idempotent: when the id is already the
+	// user's, Create returns the stored routine with created=false and
+	// writes nothing; when it is someone else's, ErrIDTaken. Returns
+	// ErrInvalidInput when an exercise id is not in the catalog.
+	Create(ctx context.Context, userID string, routineID string, name string, description *string, exercises []domain.RoutineExercise, tags []string) (domain.Routine, bool, error)
 
 	// Update replaces name, description, exercises and tags atomically.
 	// ErrNotFound when the routine does not belong to the user. A non-nil

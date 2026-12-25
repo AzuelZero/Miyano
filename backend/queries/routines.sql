@@ -3,6 +3,14 @@ INSERT INTO routines (user_id, name, description)
 VALUES ($1, $2, $3)
 RETURNING *;
 
+-- name: CreateRoutineWithID :one
+-- Client-chosen id (offline creation, sync F2). DO NOTHING on a duplicate:
+-- no row back means the id is taken, and the caller tells replay from clash.
+INSERT INTO routines (id, user_id, name, description)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (id) DO NOTHING
+RETURNING *;
+
 -- name: UpdateRoutine :one
 UPDATE routines SET name = $2, description = $3, revision = revision + 1
 WHERE id = $1 AND user_id = $4

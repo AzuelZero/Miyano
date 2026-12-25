@@ -90,6 +90,41 @@ func (q *Queries) CreateRoutine(ctx context.Context, arg CreateRoutineParams) (R
 	return i, err
 }
 
+const createRoutineWithID = `-- name: CreateRoutineWithID :one
+INSERT INTO routines (id, user_id, name, description)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (id) DO NOTHING
+RETURNING id, user_id, name, description, created_at, revision
+`
+
+type CreateRoutineWithIDParams struct {
+	ID          string
+	UserID      string
+	Name        string
+	Description *string
+}
+
+// Client-chosen id (offline creation, sync F2). DO NOTHING on a duplicate:
+// no row back means the id is taken, and the caller tells replay from clash.
+func (q *Queries) CreateRoutineWithID(ctx context.Context, arg CreateRoutineWithIDParams) (Routine, error) {
+	row := q.db.QueryRow(ctx, createRoutineWithID,
+		arg.ID,
+		arg.UserID,
+		arg.Name,
+		arg.Description,
+	)
+	var i Routine
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.Name,
+		&i.Description,
+		&i.CreatedAt,
+		&i.Revision,
+	)
+	return i, err
+}
+
 const deleteRoutine = `-- name: DeleteRoutine :execrows
 DELETE FROM routines
 WHERE id = $1 AND user_id = $2
