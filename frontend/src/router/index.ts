@@ -3,6 +3,13 @@ import { useAuthStore } from '../stores/auth'
 
 const router = createRouter({
   history: createWebHistory(),
+  // A new screen opens from its top: without this, Vue Router leaves the
+  // scroll alone and one screen's position carries into the next (the
+  // editor is used scrolled to its save button, and the routine it opens
+  // must show its title and its sync mark). Back and forward restore.
+  scrollBehavior(_to, _from, savedPosition) {
+    return savedPosition ?? { top: 0 }
+  },
   routes: [
     {
       path: '/',
