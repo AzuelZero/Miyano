@@ -1,9 +1,9 @@
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
-import { QueryClient, VueQueryPlugin } from '@tanstack/vue-query'
+import { VueQueryPlugin } from '@tanstack/vue-query'
 import { registerSW } from 'virtual:pwa-register'
 import router from './router'
-import { bindQueryClient } from './services/query_client'
+import { bindQueryClient, createAppQueryClient } from './services/query_client'
 import './assets/main.css'
 import App from './App.vue'
 
@@ -12,7 +12,7 @@ registerSW({ immediate: true })
 
 // One QueryClient, created here so that code outside components (the sync
 // engine) refetches through the same instance the plugin installs.
-const queryClient = new QueryClient()
+const queryClient = createAppQueryClient()
 bindQueryClient(queryClient)
 
 // Instantiate the app with its plugins: Pinia (session), router (screens),
