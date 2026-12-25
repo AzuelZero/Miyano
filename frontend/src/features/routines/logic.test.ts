@@ -1,3 +1,4 @@
+import { isReactive, reactive } from 'vue'
 import { describe, expect, it } from 'vitest'
 import type { Exercise } from '../../types'
 import type { EditorItem } from './logic'
@@ -130,5 +131,16 @@ describe('toRoutineInput', () => {
     })
     expect(input.name).toBe('Pierna')
     expect(input.tags).toEqual(['pierna'])
+  })
+
+  it('returns plain data, never a reactive proxy — IndexedDB cannot store one', () => {
+    // The editor's state is reactive; a save without network goes from here
+    // to the outbox in IndexedDB, where structured clone refuses a proxy.
+    const items = reactive([item({})])
+    const tags = reactive(['pierna'])
+    const input = toRoutineInput('Pierna', 'desc', items, tags)
+    expect(isReactive(input.tags)).toBe(false)
+    expect(isReactive(input.exercises)).toBe(false)
+    expect(() => structuredClone(input)).not.toThrow()
   })
 })

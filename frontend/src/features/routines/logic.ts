@@ -69,7 +69,10 @@ export function newEditorItem(exercise: Exercise): EditorItem {
   }
 }
 
-/** Builds the API payload: blank description → undefined; optional targets only when defined. */
+/** Builds the API payload: blank description → undefined; optional targets only when defined.
+ * The result is plain data on purpose: it goes to IndexedDB when the save is
+ * queued, and structured clone refuses a reactive proxy (caught by the
+ * offline save in a real browser, never by a test feeding plain objects). */
 export function toRoutineInput(name: string, description: string, items: EditorItem[], tags: string[]): RoutineInput {
   const trimmed = description.trim()
   return {
@@ -82,6 +85,6 @@ export function toRoutineInput(name: string, description: string, items: EditorI
       ...(item.durationS !== undefined ? { target_duration_s: item.durationS } : {}),
       rest_s: item.restS,
     })),
-    tags,
+    tags: [...tags],
   }
 }
