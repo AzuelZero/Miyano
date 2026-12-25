@@ -32,7 +32,7 @@ export interface RoutineMirror {
 
 let dbPromise: Promise<IDBPDatabase> | null = null
 
-function getDB(): Promise<IDBPDatabase> {
+export function getDB(): Promise<IDBPDatabase> {
   dbPromise ??= openDB(DB_NAME, DB_VERSION, {
     upgrade(db) {
       if (!db.objectStoreNames.contains(STORE_CATALOG)) {
