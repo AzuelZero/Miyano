@@ -158,6 +158,7 @@ function harness(
   const sync: SyncStore = useSync()
   return {
     sync,
+    storage,
     push,
     fetchRev,
     refresh,
@@ -262,6 +263,23 @@ describe('sync engine', () => {
 
     h.sync.acknowledgeBackOnline()
     expect(h.sync.backOnline).toBe(false)
+  })
+
+  it('coming back online to a rejected write is never announced as a sync', async () => {
+    setOnline(false)
+    const h = harness({
+      seed: [entry('rt-1')],
+      outcomes: [{ kind: 'rejected', reason: 'rechazado', detail: 'bad' }],
+    })
+    await h.sync.settled()
+
+    setOnline(true)
+    h.sync.goOnline()
+    await h.sync.settled()
+    expect(h.push).toHaveBeenCalledTimes(1)
+    expect(h.sync.backOnline).toBe(false) // "De vuelta — sincronizado" would be a lie
+    expect(h.sync.lastSyncAt).toBeNull()
+    expect(h.sync.status).toBe('unsynced')
   })
 
   it('no "back" toast when the network returns but the server does not answer', async () => {
@@ -391,5 +409,42 @@ describe('sync engine', () => {
     await h.sync.settled()
     expect(h.push).toHaveBeenCalledTimes(1)
     expect(h.sync.pendingCount).toBe(0)
+  })
+
+  it('the queue counts as read only once it has been read for this session', async () => {
+    const h = harness({ seed: [entry('rt-1')], lockHeld: true })
+    await vi.waitFor(() => expect(h.sync.queueLoaded).toBe(true))
+
+    // The next session's read hangs until we let it go.
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const read = h.storage.pending
+    vi.spyOn(h.storage, 'pending').mockImplementation(async (userId) => {
+      await gate
+      return read(userId)
+    })
+
+    loginAs('user-2') // another user signs in: a queue nobody has read yet
+    await vi.waitFor(() => expect(h.storage.pending).toHaveBeenCalledTimes(1))
+    expect(h.sync.queueLoaded).toBe(false) // nothing may conclude "not queued" yet
+
+    release()
+    await vi.waitFor(() => expect(h.sync.queueLoaded).toBe(true))
+    expect(h.sync.entries).toEqual([]) // user-1's write is not user-2's
+  })
+
+  it('discarding takes a never-uploaded routine out of the queue for good', async () => {
+    const h = harness({
+      seed: [{ ...entry('rt-new'), kind: 'create' as const, baseRevision: null }],
+      lockHeld: true,
+    })
+    await vi.waitFor(() => expect(h.sync.pendingCount).toBe(1))
+
+    await h.sync.discard('e1')
+    expect(h.map.size).toBe(0)
+    expect(h.sync.pendingCount).toBe(0)
+    expect(h.push).not.toHaveBeenCalled()
   })
 })

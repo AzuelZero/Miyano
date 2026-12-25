@@ -70,6 +70,10 @@ export function createSyncStore(deps: SyncDeps) {
     const online = ref(navigator.onLine)
     const phase = ref<SyncPhase>('idle')
     const entries = ref<OutboxEntry[]>([])
+    /** false until the queue has been read once for this session: a view
+     * must not conclude "nothing queued" — and show "this routine does not
+     * exist" — before the queue has had its say. */
+    const queueLoaded = ref(false)
     const lastSyncAt = ref<number | null>(null)
     const unreachable = ref(false)
     /** One-shot "De vuelta — sincronizado": true only after a cycle actually landed. */
@@ -95,7 +99,12 @@ export function createSyncStore(deps: SyncDeps) {
 
     async function reload(): Promise<void> {
       const userId = auth.userId
-      entries.value = userId ? await deps.storage.pending(userId) : []
+      const queued = userId ? await deps.storage.pending(userId) : []
+      // A reload that raced a session change must not mark the new
+      // session's queue as read — the reload that change started will.
+      if (auth.userId !== userId) return
+      entries.value = queued
+      queueLoaded.value = true
     }
 
     async function pull(): Promise<void> {
@@ -159,8 +168,11 @@ export function createSyncStore(deps: SyncDeps) {
               await deps.refresh()
               deps.broadcast({ type: 'synced' })
             }
-            if (!result.stopped) {
-              unreachable.value = false
+            if (!result.stopped) unreachable.value = false
+            // In sync with the server only when everything it was given
+            // landed. A cycle that flagged rejected work is not a sync, and
+            // must never be announced or stamped as one.
+            if (!result.stopped && !result.flagged) {
               lastSyncAt.value = deps.now()
               if (oweToast) {
                 oweToast = false
@@ -220,6 +232,13 @@ export function createSyncStore(deps: SyncDeps) {
       await reload()
       if (stored.status === 'pending') void requestCycle('queue')
       return stored
+    }
+
+    /** Takes one queued write out — the user discards a routine that never
+     * reached the server (fork F1: deletes are never queued). */
+    async function discard(id: string): Promise<void> {
+      await deps.storage.remove(id)
+      await reload()
     }
 
     // --- browser events ---
@@ -287,6 +306,7 @@ export function createSyncStore(deps: SyncDeps) {
       () => {
         lastRev = null
         pulled = false
+        queueLoaded.value = false
         void reload()
         void requestCycle('queue')
       },
@@ -298,6 +318,7 @@ export function createSyncStore(deps: SyncDeps) {
       backOnline,
       phase,
       entries,
+      queueLoaded,
       lastSyncAt,
       unreachable,
       pendingCount,
@@ -308,6 +329,7 @@ export function createSyncStore(deps: SyncDeps) {
       settled,
       syncNow,
       enqueue,
+      discard,
       reload,
       goOffline,
       goOnline,
