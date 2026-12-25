@@ -24,6 +24,11 @@ export type PushOutcome =
 export const REJECTED_REASON = 'El servidor rechazó este cambio.'
 export const CONFLICT_REASON = 'La rutina cambió en otro dispositivo desde que la editaste.'
 
+/** The same conflict, said in the editor when a DIRECT save loses the race
+ * (nothing is queued for the engine to resolve). */
+export const CONFLICT_SAVE_MESSAGE =
+  'Esta rutina cambió en otro dispositivo. Vuelve a abrirla, revisa la versión actual y repite tus cambios.'
+
 export async function pushEntry(entry: OutboxEntry): Promise<PushOutcome> {
   try {
     return entry.kind === 'create' ? await pushCreate(entry) : await pushUpdate(entry)

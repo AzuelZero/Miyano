@@ -10,16 +10,25 @@ export async function getRoutine(id: string): Promise<RoutineDetail> {
   return apiJson<RoutineDetail>(`/routines/${id}`)
 }
 
-export async function createRoutine(input: RoutineInput): Promise<RoutineDetail> {
+/**
+ * Creates the routine under a device-chosen id (fork F2). Every create
+ * carries one, online or not: if the server's answer is lost, the queued
+ * retry sends the SAME id and the server answers 200 instead of adding a
+ * second routine.
+ */
+export async function createRoutine(input: RoutineInput, id: string): Promise<RoutineDetail> {
   return apiJson<RoutineDetail>('/routines', {
     method: 'POST',
-    body: JSON.stringify(input),
+    body: JSON.stringify({ id, ...input }),
   })
 }
 
-export async function updateRoutine(id: string, input: RoutineInput): Promise<RoutineDetail> {
+/** A conditioned write: with `ifMatch` the server answers 409 instead of
+ * overwriting a routine that changed since this edit began (sync D1). */
+export async function updateRoutine(id: string, input: RoutineInput, ifMatch?: number): Promise<RoutineDetail> {
   return apiJson<RoutineDetail>(`/routines/${id}`, {
     method: 'PUT',
+    headers: ifMatch === undefined ? {} : { 'If-Match': String(ifMatch) },
     body: JSON.stringify(input),
   })
 }

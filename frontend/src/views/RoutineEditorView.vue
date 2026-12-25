@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, useId, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useQueryClient } from '@tanstack/vue-query'
 import { ChevronLeft, X } from 'lucide-vue-next'
 import AppShell from '../components/AppShell.vue'
 import BaseButton from '../components/BaseButton.vue'
@@ -11,8 +10,9 @@ import { ApiError } from '../services/api'
 import { useExercises } from '../features/exercises/composables'
 import ExercisePicker from '../features/routines/components/ExercisePicker.vue'
 import RoutineItemEditor from '../features/routines/components/RoutineItemEditor.vue'
-import { useRoutine } from '../features/routines/composables'
-import { createRoutine, updateRoutine } from '../features/routines/services'
+import { useRoutineView, useSaveRoutine } from '../features/routines/composables'
+import { CONFLICT_SAVE_MESSAGE } from '../features/routines/push'
+import { newRoutineId } from '../features/routines/pending'
 import {
   estimateTotalTimeS,
   formatDuration,
@@ -25,14 +25,19 @@ import type { Exercise } from '../types'
 
 const route = useRoute()
 const router = useRouter()
-const queryClient = useQueryClient()
 
 // Two modes by route: /routines/new (no id) and /routines/:id/edit.
 const routeId = typeof route.params.id === 'string' ? route.params.id : null
 const isEdit = routeId !== null
 
-// Edit mode only: the query exists solely when there is an id to hydrate from.
-const routineQuery = isEdit && routeId ? useRoutine(routeId) : null
+// A create picks its id up front (fork F2): every create carries one, so a
+// save whose answer is lost is retried under the SAME id — never a second
+// routine.
+const newId = newRoutineId()
+
+// Edit mode only: the query exists solely when there is an id to hydrate
+// from. It reads the queued version first when there is unsent work.
+const routineView = isEdit && routeId ? useRoutineView(routeId) : null
 
 // Catalog cache (same ['exercises'] key as the catalog view — deduped fetch).
 const { data: catalogData } = useExercises()
@@ -44,6 +49,8 @@ const tagDraft = ref('')
 const items = ref<EditorItem[]>([])
 const formError = ref<string | null>(null)
 const saving = ref(false)
+// The revision this edit builds on (it becomes If-Match); set at hydration.
+const baseRevision = ref<number | null>(null)
 
 const tagsInputId = useId()
 
@@ -51,14 +58,16 @@ const tagsInputId = useId()
 const estimate = computed(() => formatDuration(estimateTotalTimeS(items.value)))
 
 const hydrated = ref(false)
-const editLoadError = computed(() => routineQuery?.isError.value ?? false)
+const editLoadError = computed(() => routineView?.isError.value ?? false)
+const editNotFound = computed(() => routineView?.isNotFound.value ?? false)
 
 // Hydrate the draft once the routine arrives (edit mode).
 watch(
-  () => routineQuery?.data.value,
+  () => routineView?.view.value,
   (routine) => {
     if (!routine || hydrated.value) return
     hydrated.value = true
+    baseRevision.value = routine.revision
     name.value = routine.name
     description.value = routine.description ?? ''
     tags.value = [...routine.tags]
@@ -125,7 +134,9 @@ function validate(): string | null {
   return null
 }
 
-async function save(): Promise<void> {
+const { save } = useSaveRoutine()
+
+async function onSave(): Promise<void> {
   const problem = validate()
   if (problem) {
     formError.value = problem
@@ -135,27 +146,38 @@ async function save(): Promise<void> {
   saving.value = true
   const input = toRoutineInput(name.value, description.value, items.value, tags.value)
   try {
-    const saved = isEdit && routeId ? await updateRoutine(routeId, input) : await createRoutine(input)
-    await queryClient.invalidateQueries({ queryKey: ['routines'] })
-    if (isEdit && routeId) {
-      await queryClient.invalidateQueries({ queryKey: ['routine', routeId] })
-    }
+    // Online and clean this goes straight to the server; offline, with
+    // unsent work, or when the send fails it lands in the outbox. Either
+    // way the routine is on the next screen the moment this resolves.
+    const saved = await save({
+      id: isEdit && routeId ? routeId : newId,
+      input,
+      baseRevision: isEdit ? baseRevision.value : null,
+      isNew: !isEdit,
+    })
     router.push(`/routines/${saved.id}`)
   } catch (err) {
     // Spec (routines-ui): saving a routine that vanished (404) informs the
     // user AND returns to the list — the draft has nowhere left to go.
     if (err instanceof ApiError && err.status === 404 && isEdit) {
-      await queryClient.invalidateQueries({ queryKey: ['routines'] })
       await router.push({ path: '/routines', query: { aviso: 'rutina-borrada' } })
       return
     }
-    formError.value =
-      err instanceof ApiError
-        ? err.message
-        : 'No se pudo conectar con el servidor. ¿Está la API corriendo?'
+    formError.value = saveError(err)
   } finally {
     saving.value = false
   }
+}
+
+/** What the editor says when the server answered but did not take the save. */
+function saveError(err: unknown): string {
+  if (!(err instanceof ApiError)) {
+    // Not the network (that went to the queue): the device itself could not
+    // save, or something broke.
+    return 'No se pudo guardar la rutina. Inténtalo de nuevo en un momento.'
+  }
+  if (err.status === 409 && isEdit) return CONFLICT_SAVE_MESSAGE
+  return err.message
 }
 </script>
 
@@ -174,11 +196,14 @@ async function save(): Promise<void> {
         {{ isEdit ? 'Editar rutina' : 'Nueva rutina' }}
       </h1>
 
-      <BaseCard v-if="editLoadError" class="border-danger/40">
+      <BaseCard v-if="editLoadError || editNotFound" class="border-danger/40">
         <p class="font-semibold">No se pudo cargar la rutina</p>
         <p class="mt-1 text-sm text-muted">
           Se ha borrado o la API no responde. Vuelve a la lista y reintenta.
         </p>
+        <BaseButton variant="ghost" type="button" class="mt-4" @click="router.push('/routines')">
+          Volver a rutinas
+        </BaseButton>
       </BaseCard>
 
       <div v-else-if="isEdit && !hydrated" class="animate-pulse" aria-label="Cargando rutina">
@@ -187,7 +212,7 @@ async function save(): Promise<void> {
         <div class="mt-3 h-24 rounded-lg bg-secondary/40" />
       </div>
 
-      <form v-else class="flex flex-col gap-4" novalidate @submit.prevent="save">
+      <form v-else class="flex flex-col gap-4" novalidate @submit.prevent="onSave">
         <BaseCard class="flex flex-col gap-4">
           <BaseInput v-model="name" label="Nombre" placeholder="P. ej. Tren superior en casa" />
           <BaseInput v-model="description" label="Descripción" placeholder="Opcional" />

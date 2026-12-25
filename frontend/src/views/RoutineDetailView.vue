@@ -6,22 +6,26 @@ import { ChevronLeft, Pencil, Trash2 } from 'lucide-vue-next'
 import AppShell from '../components/AppShell.vue'
 import BaseButton from '../components/BaseButton.vue'
 import BaseCard from '../components/BaseCard.vue'
+import SyncBadge from '../components/SyncBadge.vue'
 import { ApiError } from '../services/api'
 import { putFitnessLevel } from '../services/me'
 import { useExercises } from '../features/exercises/composables'
-import { useRoutine } from '../features/routines/composables'
-import { deleteRoutine } from '../features/routines/services'
+import { deleteSyncedRoutine, discardQueuedRoutine, useRoutineView } from '../features/routines/composables'
 import { FITNESS_LEVELS, formatDuration } from '../features/routines/logic'
+import { deleteState, type DeleteState } from '../features/routines/pending'
 import type { RoutineExercise } from '../types'
+import { useSyncStore } from '../stores/sync'
 
 const route = useRoute()
 const router = useRouter()
 const queryClient = useQueryClient()
 
 const id = route.params.id as string
-const { data, isPending, isError, error, refetch } = useRoutine(id)
-
-const isNotFound = computed(() => error.value instanceof ApiError && error.value.status === 404)
+const sync = useSyncStore()
+// The routine as it is on screen: the server's, or the queued write over it.
+// A routine created offline lives in the queue alone, so the view waits for
+// the queue before it says "does not exist".
+const { view, entry, isPending, isNotFound, isError, refetch } = useRoutineView(id)
 
 // Exercise names come from the catalog cache (same ['exercises'] key as the
 // catalog view — vue-query dedupes the call). 'Ejercicio' while it loads.
@@ -56,8 +60,23 @@ function toRows(entries: RoutineExercise[]): RoutineRow[] {
   })
 }
 
-const baseRows = computed(() => (data.value ? toRows(data.value.exercises) : []))
-const scaledRows = computed(() => (data.value ? toRows(data.value.scaled_exercises) : []))
+const baseRows = computed(() => (view.value ? toRows(view.value.exercises) : []))
+// null while the routine has unsent work: only the server scales (D007).
+const scaledRows = computed(() =>
+  view.value?.scaled_exercises ? toRows(view.value.scaled_exercises) : [],
+)
+
+// What to say about unsent work: where it is saved, and what happens next.
+const unsyncedNote = computed<string | null>(() => {
+  const status = view.value?.unsynced
+  if (status === 'failed') return entry.value?.lastError ?? null
+  if (status === 'pending') {
+    return sync.online
+      ? 'Guardada en este dispositivo. Subirá en un momento.'
+      : 'Guardada en este dispositivo. Subirá sola cuando vuelva la conexión.'
+  }
+  return null
+})
 
 // Level switch: PUT the new level, then refetch the routine (it re-scales)
 // and the home level card.
@@ -65,7 +84,7 @@ const levelPending = ref(false)
 const levelError = ref<string | null>(null)
 
 async function setLevel(levelId: string): Promise<void> {
-  if (levelPending.value || !data.value || data.value.level.id === levelId) return
+  if (levelPending.value || !view.value || view.value.level?.id === levelId) return
   levelPending.value = true
   levelError.value = null
   try {
@@ -82,17 +101,38 @@ async function setLevel(levelId: string): Promise<void> {
   }
 }
 
+// Deleting is the one write that never queues (fork F1): without a network
+// there is nothing to send, and a routine with unsent edits cannot leave
+// until they do — except one that never reached the server, which is simply
+// taken out of this device.
+const deletion = computed(() => deleteState(sync.online, entry.value))
+const DELETE_NOTE: Record<Exclude<DeleteState, 'ready'>, string> = {
+  'discards-create': 'Aún no está en el servidor: se borrará de este dispositivo.',
+  'blocked-unsent': 'Tiene cambios sin subir. Podrás borrarla cuando se sincronice.',
+  'blocked-offline': 'Borrar necesita conexión. La rutina sigue guardada en este dispositivo.',
+}
+const deleteNote = computed(() => (deletion.value === 'ready' ? null : DELETE_NOTE[deletion.value]))
+const deleteBlocked = computed(() => deletion.value === 'blocked-unsent' || deletion.value === 'blocked-offline')
+
 const isDeleting = ref(false)
 const deleteError = ref<string | null>(null)
 
-function confirmDelete(): void {
-  if (!data.value || isDeleting.value) return
-  const confirmed = window.confirm('¿Borrar esta rutina? Esta acción no se puede deshacer.')
+function onDelete(): void {
+  const state = deletion.value
+  if (!view.value || isDeleting.value || deleteBlocked.value) return
+  const confirmed =
+    state === 'discards-create'
+      ? window.confirm('¿Descartar esta rutina? Aún no está en el servidor y se borrará de este dispositivo.')
+      : window.confirm('¿Borrar esta rutina? Esta acción no se puede deshacer.')
   if (!confirmed) return
   isDeleting.value = true
   deleteError.value = null
-  void deleteRoutine(id)
-    .then(() => queryClient.invalidateQueries({ queryKey: ['routines'] }))
+  const queuedEntry = entry.value
+  const removal =
+    state === 'discards-create' && queuedEntry
+      ? discardQueuedRoutine(id, queuedEntry.id)
+      : deleteSyncedRoutine(id)
+  void removal
     .then(() => router.push('/routines'))
     .catch((err: unknown) => {
       deleteError.value =
@@ -138,15 +178,19 @@ function confirmDelete(): void {
         </BaseButton>
       </BaseCard>
 
-      <template v-else-if="data">
+      <template v-else-if="view">
         <header>
-          <h1 class="font-display text-3xl font-bold tracking-[0.04em]">{{ data.name }}</h1>
-          <p v-if="data.description" class="mt-1.5 leading-relaxed text-muted">
-            {{ data.description }}
+          <h1 class="font-display text-3xl font-bold tracking-[0.04em]">{{ view.name }}</h1>
+          <div v-if="view.unsynced" class="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1">
+            <SyncBadge :status="view.unsynced" />
+            <p class="text-sm leading-relaxed text-muted">{{ unsyncedNote }}</p>
+          </div>
+          <p v-if="view.description" class="mt-1.5 leading-relaxed text-muted">
+            {{ view.description }}
           </p>
-          <p v-if="data.tags.length" class="mt-2 flex flex-wrap gap-1.5">
+          <p v-if="view.tags.length" class="mt-2 flex flex-wrap gap-1.5">
             <span
-              v-for="tag in data.tags"
+              v-for="tag in view.tags"
               :key="tag"
               class="rounded-full border border-white/15 px-2 py-0.5 text-xs text-muted"
             >
@@ -158,7 +202,7 @@ function confirmDelete(): void {
         <BaseCard>
           <div class="flex items-baseline justify-between gap-3">
             <h2 class="text-lg font-semibold">Base</h2>
-            <p class="tabular-nums text-sm text-muted">{{ formatDuration(data.total_time_s) }}</p>
+            <p class="tabular-nums shrink-0 text-sm text-muted">{{ formatDuration(view.total_time_s) }}</p>
           </div>
           <ul class="mt-2">
             <li
@@ -177,14 +221,20 @@ function confirmDelete(): void {
         <BaseCard>
           <div class="flex items-baseline justify-between gap-3">
             <h2 class="text-lg font-semibold">
-              Tu nivel: {{ data.level.name }}
-              <span class="tabular-nums">×{{ data.level.scale_factor.toFixed(2) }}</span>
+              <template v-if="view.level">
+                Tu nivel: {{ view.level.name }}
+                <span class="tabular-nums">×{{ view.level.scale_factor.toFixed(2) }}</span>
+              </template>
+              <template v-else>Tu nivel</template>
             </h2>
-            <p class="tabular-nums text-sm text-muted">
-              {{ formatDuration(data.total_time_scaled_s) }}
+            <p v-if="view.total_time_scaled_s !== null" class="tabular-nums shrink-0 text-sm text-muted">
+              {{ formatDuration(view.total_time_scaled_s) }}
             </p>
           </div>
-          <ul class="mt-2">
+          <p v-if="view.scaled_exercises === null" class="mt-2 text-sm leading-relaxed text-muted">
+            Se recalcula cuando la rutina se sincronice.
+          </p>
+          <ul v-else class="mt-2">
             <li
               v-for="row in scaledRows"
               :key="row.key"
@@ -206,10 +256,10 @@ function confirmDelete(): void {
               :key="level.id"
               type="button"
               :disabled="levelPending"
-              :aria-pressed="data.level.id === level.id"
+              :aria-pressed="view.level?.id === level.id"
               class="rounded-full border px-3.5 py-1.5 text-sm font-semibold transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-bright disabled:cursor-not-allowed disabled:opacity-55"
               :class="
-                data.level.id === level.id
+                view.level?.id === level.id
                   ? 'border-primary-bright bg-primary-bright/15 text-primary-bright'
                   : 'border-white/15 text-muted hover:border-white/30 hover:text-text'
               "
@@ -225,24 +275,21 @@ function confirmDelete(): void {
         </BaseCard>
 
         <div class="grid grid-cols-2 gap-3">
-          <BaseButton
-            variant="ghost"
-            type="button"
-            @click="router.push(`/routines/${data.id}/edit`)"
-          >
+          <BaseButton variant="ghost" type="button" @click="router.push(`/routines/${view.id}/edit`)">
             <Pencil class="size-4" aria-hidden="true" />
             Editar
           </BaseButton>
           <button
             type="button"
-            :disabled="isDeleting"
+            :disabled="isDeleting || deleteBlocked"
             class="flex items-center justify-center gap-2 rounded-md border border-danger/50 px-4 py-3 font-semibold text-danger transition-colors duration-150 hover:bg-danger/10 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-bright disabled:cursor-not-allowed disabled:opacity-55"
-            @click="confirmDelete"
+            @click="onDelete"
           >
             <Trash2 class="size-4" aria-hidden="true" />
-            Borrar
+            {{ deletion === 'discards-create' ? 'Descartar' : 'Borrar' }}
           </button>
         </div>
+        <p v-if="deleteNote" class="text-sm leading-relaxed text-muted">{{ deleteNote }}</p>
         <p v-if="deleteError" class="text-sm text-danger" role="alert">{{ deleteError }}</p>
       </template>
     </div>

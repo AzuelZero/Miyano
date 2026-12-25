@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import type { RoutineSummary } from '../../../types'
+import type { RoutineCardView } from '../pending'
 import { formatDuration } from '../logic'
+import SyncBadge from '../../../components/SyncBadge.vue'
 
-defineProps<{ routine: RoutineSummary }>()
+defineProps<{ routine: RoutineCardView }>()
 </script>
 
 <template>
@@ -10,7 +11,19 @@ defineProps<{ routine: RoutineSummary }>()
     :to="`/routines/${routine.id}`"
     class="flex flex-col gap-2.5 rounded-lg border border-white/6 bg-surface p-4 transition-colors hover:border-primary-bright/40 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-bright"
   >
-    <p class="font-semibold leading-snug">{{ routine.name }}</p>
+    <div class="flex items-start justify-between gap-3">
+      <p class="min-w-0 font-semibold leading-snug">{{ routine.name }}</p>
+      <!-- The one authored moment of the mark: it fades as the change lands.
+           Reduced motion is honored globally (main.css). -->
+      <Transition
+        enter-active-class="transition-opacity duration-200 ease-out"
+        leave-active-class="transition-opacity duration-200 ease-out"
+        enter-from-class="opacity-0"
+        leave-to-class="opacity-0"
+      >
+        <SyncBadge v-if="routine.unsynced" :status="routine.unsynced" />
+      </Transition>
+    </div>
     <p v-if="routine.description" class="line-clamp-1 text-sm leading-relaxed text-muted">
       {{ routine.description }}
     </p>

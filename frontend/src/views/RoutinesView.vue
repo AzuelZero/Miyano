@@ -1,15 +1,13 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { useQuery } from '@tanstack/vue-query'
 import { ClipboardList, Plus, SearchX } from 'lucide-vue-next'
 import AppShell from '../components/AppShell.vue'
 import BaseButton from '../components/BaseButton.vue'
 import BaseCard from '../components/BaseCard.vue'
 import RoutineCard from '../features/routines/components/RoutineCard.vue'
 import TagFilter from '../features/routines/components/TagFilter.vue'
-import { useRoutines } from '../features/routines/composables'
-import { listRoutines } from '../features/routines/services'
+import { useRoutineViews } from '../features/routines/composables'
 
 const route = useRoute()
 const router = useRouter()
@@ -41,21 +39,19 @@ watch(activeTag, (tag) => {
 })
 
 // Unfiltered listing: feeds the tag facets. Shares the ['routines', null]
-// cache entry with the display query below (one fetch while no tag is active).
-const { data: allRoutines } = useRoutines()
+// cache entry with the display list below (one fetch while no tag is active).
+const noTag = ref('')
+const all = useRoutineViews(noTag)
 
-// Display list: server-filtered by the selected tag. The reactive key mirrors
-// the contracted ['routines', tag ?? null] shape; useRoutines takes a plain
-// string captured at setup, so the tag switch is keyed here instead.
-const { data, isPending, isError, refetch } = useQuery({
-  queryKey: computed(() => ['routines', activeTag.value === '' ? null : activeTag.value]),
-  queryFn: () => listRoutines(activeTag.value === '' ? undefined : activeTag.value),
-})
+// Display list: server-filtered by the selected tag, with the queue's
+// unsent work laid over it — online or not (sync D3).
+const { routines, isPending, isError, refetch } = useRoutineViews(activeTag)
 
-// Tag facets: union of the tags of every routine in the (unfiltered) listing.
+// Tag facets: union of the tags of every routine on screen, queued ones
+// included, so a routine created offline is findable by its tags at once.
 const allTags = computed<string[]>(() => {
   const seen = new Set<string>()
-  for (const routine of allRoutines.value ?? []) for (const tag of routine.tags) seen.add(tag)
+  for (const routine of all.routines.value) for (const tag of routine.tags) seen.add(tag)
   return [...seen].sort((a, b) => a.localeCompare(b))
 })
 </script>
@@ -66,8 +62,8 @@ const allTags = computed<string[]>(() => {
       <header class="flex items-end justify-between gap-3">
         <div>
           <h1 class="font-display text-3xl font-bold tracking-[0.04em]">Rutinas</h1>
-          <p v-if="!isPending && data" class="tabular-nums mt-1 text-sm text-muted">
-            {{ data.length }} rutinas<span v-if="activeTag"> con «{{ activeTag }}»</span>
+          <p v-if="routines.length" class="tabular-nums mt-1 text-sm text-muted">
+            {{ routines.length }} rutinas<span v-if="activeTag"> con «{{ activeTag }}»</span>
           </p>
         </div>
         <RouterLink
@@ -91,7 +87,9 @@ const allTags = computed<string[]>(() => {
 
       <TagFilter v-if="allTags.length" v-model="activeTag" :tags="allTags" />
 
-      <div v-if="isPending" class="flex flex-col gap-3" aria-label="Cargando rutinas">
+      <!-- What is on screen shows first — unsent work included, even when
+           the server cannot be reached; only an empty screen explains itself. -->
+      <div v-if="isPending && !routines.length" class="flex flex-col gap-3" aria-label="Cargando rutinas">
         <div v-for="n in 4" :key="n" class="animate-pulse rounded-lg border border-white/6 bg-surface p-4">
           <div class="h-5 w-2/3 rounded bg-secondary/40" />
           <div class="mt-3 h-3 w-1/3 rounded bg-secondary/40" />
@@ -99,15 +97,15 @@ const allTags = computed<string[]>(() => {
         </div>
       </div>
 
+      <div v-else-if="routines.length" class="flex flex-col gap-3">
+        <RoutineCard v-for="routine in routines" :key="routine.id" :routine="routine" />
+      </div>
+
       <BaseCard v-else-if="isError" class="border-danger/40">
         <p class="font-semibold">No se pudo cargar las rutinas</p>
         <p class="mt-1 text-sm text-muted">Comprueba que la API está corriendo y reintenta.</p>
         <BaseButton variant="ghost" type="button" class="mt-4" @click="() => refetch()">Reintentar</BaseButton>
       </BaseCard>
-
-      <div v-else-if="data?.length" class="flex flex-col gap-3">
-        <RoutineCard v-for="routine in data" :key="routine.id" :routine="routine" />
-      </div>
 
       <div
         v-else-if="activeTag !== ''"

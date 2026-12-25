@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { watch } from 'vue'
-import { ClipboardList, Dumbbell, House, LogOut, WifiOff } from 'lucide-vue-next'
+import { ClipboardList, Dumbbell, House, LogOut } from 'lucide-vue-next'
 import { useRouter } from 'vue-router'
 import { useAuthStore } from '../stores/auth'
 import { useSyncStore } from '../stores/sync'
+import SyncBanner from './SyncBanner.vue'
 
 // App chrome: minimal topbar + centered content + bottom nav (authenticated
 // screens only; existing sections only — no dead UI, craft-floor).
@@ -48,7 +49,7 @@ function logout(): void {
 
 <template>
   <div class="flex min-h-dvh flex-col">
-    <header class="flex items-center justify-between px-5 py-4">
+    <header class="flex items-center justify-between px-5 pt-4" :class="auth.isAuthenticated ? 'pb-1' : 'pb-4'">
       <RouterLink to="/home" class="font-display text-xl font-bold tracking-[0.08em] text-text">
         ミヤノ
       </RouterLink>
@@ -63,20 +64,16 @@ function logout(): void {
       </button>
     </header>
 
-    <!-- Offline state lives under the header, ALWAYS honest (design decision 8). -->
-    <div
-      v-if="auth.isAuthenticated && !sync.online"
-      role="status"
-      class="mx-auto w-full max-w-[640px] px-5"
-    >
-      <div class="flex items-center gap-2 rounded-lg border border-white/10 bg-surface px-3.5 py-2.5 text-sm text-muted">
-        <WifiOff class="size-4 shrink-0 text-muted" aria-hidden="true" />
-        <span>Sin conexión — tus cambios se guardan en este dispositivo y suben al volver.</span>
-      </div>
-    </div>
+    <!-- The sync line is the header's second row, not a line above the page's
+         heading: it hugs the wordmark (same padding band, 4px under the top
+         row) and keeps a full step of air above the page, so it never reads
+         as a kicker. It says the same thing on every screen. -->
+    <SyncBanner v-if="auth.isAuthenticated" />
 
+    <!-- "De vuelta — sincronizado": brief acknowledgment when connectivity
+         returns — only once a cycle actually landed (design decision 8). -->
     <div
-      v-else-if="auth.isAuthenticated && sync.backOnline"
+      v-if="auth.isAuthenticated && sync.backOnline"
       role="status"
       class="mx-auto w-full max-w-[640px] px-5"
     >
